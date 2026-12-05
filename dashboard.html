@@ -13195,6 +13195,7 @@ function pfDetailHtml(){
   head += pfFundBarHtml(pf, _R0);
   if (!_R0.T.fund) head += pfEquityBarHtml(pf);
   else head += pfFundCardHtml(pf, _R0);
+  head += pfSettingsBarHtml(pf);
   var xb = function(label, fn, bg, title){ return '<button onclick="'+fn+'" title="'+title+'" style="padding:6px 12px;border:none;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer;color:#fff;background:'+bg+'">'+label+'</button>'; };
   if (pf.items.length) head += '<div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:-4px 0 12px">'
     + '<span style="font-size:11px;color:#374151;font-weight:600;margin-right:2px">Export</span>'
@@ -13734,6 +13735,106 @@ function pfClearEquity(){
     pfCurrent.equity_type = null; pfCurrent.equity_value = null; pfRender();
   }).catch(function(err){ alert(err.message); });
 }
+
+// ------------------------------------------------------- portfolio settings ---
+// Per-portfolio SDA manager fee, Radius BA fee, Radius PM fee and cap rate.
+// Blank = the screener setting. Only admins can change them (server checks too).
+// pfScoped() applies them to every portfolio calculation and export.
+var PF_SET_KEYS = [
+  {k:'mgr_fee',  label:'SDA manager fee', hint:'% of rent, ex GST'},
+  {k:'ba_fee',   label:'Radius BA fee',   hint:'% of purchase price'},
+  {k:'pm_fee',   label:'Radius PM fee',   hint:'% of build contract'},
+  {k:'cap_rate', label:'Cap rate',        hint:'valuation'}
+];
+function pfSettingVal(pf, k){ var v = pf ? pf[k] : null; return (v === null || v === undefined || v === '' || isNaN(Number(v))) ? null : Number(v); }
+function pfHasSettings(pf){ return PF_SET_KEYS.some(function(d){ return pfSettingVal(pf, d.k) !== null; }); }
+// The screener's own values (even while a portfolio's settings are applied).
+function pfScreenerSetting(k, pf){
+  var B = pfScoped._base;
+  var st = ((pf && pf.items && pf.items[0] && pf.items[0].snapshot) || {}).state || 'vic';
+  if (!PARAMS[st]) st = 'vic';
+  if (k === 'mgr_fee')  return B ? B.mgr : SH.sdaMgr;
+  if (k === 'cap_rate') return B ? B.cap : SH.cap;
+  if (k === 'ba_fee')   return B ? B.p[st].ba : PARAMS[st].ba;
+  if (k === 'pm_fee')   return B ? B.p[st].baBuild : (PARAMS[st].baBuild || 0);
+  return null;
+}
+function pfSettingsBarHtml(pf){
+  var me = window.CURRENT_USER || {};
+  var canSet = !!me.is_admin;
+  if (!canSet && !pfHasSettings(pf)) return '';
+  var pct = function(v){ return +(v*100).toFixed(3); };
+  var box = '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;background:#fff7ed;border:1px solid #fed7aa;border-radius:8px;padding:8px 12px;margin:0 0 12px">'
+    + '<span style="font-size:11px;font-weight:700;color:#9A3412">Portfolio settings</span>';
+  PF_SET_KEYS.forEach(function(d){
+    var v = pfSettingVal(pf, d.k), base = pfScreenerSetting(d.k, pf);
+    if (canSet){
+      box += '<label style="display:flex;align-items:center;gap:4px;font-size:11px;color:#374151" title="'+d.hint+'. Leave blank to use the screener setting ('+pct(base)+'%).">'+d.label
+        + ' <input type="number" id="pf-set-'+d.k+'" min="0" step="0.25" value="'+(v!==null?pct(v):'')+'" placeholder="'+pct(base)+'"'
+        + ' onkeydown="if(event.key===\'Enter\')pfSaveSettings()" style="width:64px;padding:4px 6px;border:1px solid '+(v!==null?'#ea580c':'#fdba74')+';border-radius:6px;font-size:12px;'+(v!==null?'font-weight:700':'')+'">%</label>';
+    } else {
+      box += '<span style="font-size:11px;color:#374151">'+d.label+' <b>'+pct(v!==null?v:base)+'%</b>'+(v!==null?'':' <span style="color:#6B7280">(screener)</span>')+'</span>';
+    }
+  });
+  if (canSet){
+    box += '<button onclick="pfSaveSettings()" style="padding:5px 12px;border:none;border-radius:6px;background:#EA580C;color:#fff;font-size:11px;font-weight:700;cursor:pointer">Apply</button>'
+      + (pfHasSettings(pf) ? '<button onclick="pfClearSettings()" style="padding:5px 10px;border:1px solid #fdba74;border-radius:6px;background:#fff;color:#9A3412;font-size:11px;font-weight:700;cursor:pointer">Reset to screener</button>' : '');
+  }
+  box += '<span style="font-size:10px;color:#6B7280;flex-basis:100%">'
+    + (canSet ? 'Blank = the screener setting (shown greyed). ' : '')
+    + 'Applies to every property in this portfolio and to its exports. A fee changed on one property&rsquo;s itemised costs still wins for that property.'
+    + (canSet ? ' Only admins can change these.' : '') + '</span></div>';
+  return box;
+}
+function pfSaveSettings(){
+  if (!pfCurrent) return;
+  var body = {}, bad = '';
+  PF_SET_KEYS.forEach(function(d){
+    var el = document.getElementById('pf-set-'+d.k); if (!el) return;
+    var raw = String(el.value||'').replace(/[%\s]/g,'');
+    if (raw === ''){ body[d.k] = null; return; }
+    var n = parseFloat(raw);
+    if (isNaN(n) || n < 0){ bad = d.label; return; }
+    body[d.k] = Math.round(n*1000)/100000;   // % -> fraction, 3 dp of a percent
+  });
+  if (bad){ alert(bad+' must be a percentage of 0 or more.'); return; }
+  pfApi('PUT','/api/portfolios/'+pfCurrent.id, body).then(function(){
+    Object.keys(body).forEach(function(k){ pfCurrent[k] = body[k]; });
+    pfRender();
+  }).catch(function(err){ alert(err.message); });
+}
+function pfClearSettings(){
+  if (!pfCurrent) return;
+  var body = {}; PF_SET_KEYS.forEach(function(d){ body[d.k] = null; });
+  pfApi('PUT','/api/portfolios/'+pfCurrent.id, body).then(function(){
+    Object.keys(body).forEach(function(k){ pfCurrent[k] = null; });
+    pfRender();
+  }).catch(function(err){ alert(err.message); });
+}
+// Run fn with this portfolio's settings swapped into SH / PARAMS, then put the
+// screener values back (always, even on an error). Re-entrant: an inner call
+// just runs fn under the settings already applied.
+function pfScoped(pf, fn){
+  if (pfScoped._base || !pf || !pfHasSettings(pf)) return fn();
+  var B = {mgr:SH.sdaMgr, cap:SH.cap, p:{}};
+  Object.keys(PARAMS).forEach(function(st){ B.p[st] = {ba:PARAMS[st].ba, baBuild:PARAMS[st].baBuild}; });
+  pfScoped._base = B;
+  try {
+    var mg = pfSettingVal(pf,'mgr_fee'), cp = pfSettingVal(pf,'cap_rate'), ba = pfSettingVal(pf,'ba_fee'), pm = pfSettingVal(pf,'pm_fee');
+    if (mg !== null) SH.sdaMgr = mg;
+    if (cp !== null && cp > 0) SH.cap = cp;
+    Object.keys(PARAMS).forEach(function(st){
+      if (ba !== null) PARAMS[st].ba = ba;
+      if (pm !== null) PARAMS[st].baBuild = pm;
+    });
+    return fn();
+  } finally {
+    SH.sdaMgr = B.mgr; SH.cap = B.cap;
+    Object.keys(B.p).forEach(function(st){ PARAMS[st].ba = B.p[st].ba; PARAMS[st].baBuild = B.p[st].baBuild; });
+    pfScoped._base = null;
+  }
+}
+pfScoped._base = null;
 
 // ---------------------------------------------------------------- residents ---
 function pfSetOcc(itemId){
@@ -14432,6 +14533,20 @@ function pfExportFunder(kind){
     if (kind === 'pdf') pfRenderFunderPDF(d); else pfRenderFunderXLSX(d);
   }).catch(function(err){ alert('Could not prepare the funder export: '+err.message); });
 }
+// Every portfolio screen, recalculation and export runs under the portfolio's
+// own fee / cap rate settings. The portfolio is the first argument when it is
+// passed in, otherwise the open one (pfCurrent).
+(function(){
+  var isPf = function(x){ return x && typeof x === 'object' && Array.isArray(x.items) && x.id != null; };
+  ['pfDetailHtml','pfSaveItemised','pfFullExportData','pfFunderExportData','pfItReady','pfItProject','pfItAssumptionsFor',
+   'pfEarningsDownload','pfRenderFullPDF','pfRenderFullXLSX','pfRenderFunderPDF','pfRenderFunderXLSX'].forEach(function(name){
+    var f = window[name]; if (typeof f !== 'function') return;
+    window[name] = function(){
+      var args = arguments, self = this;
+      return pfScoped(isPf(args[0]) ? args[0] : pfCurrent, function(){ return f.apply(self, args); });
+    };
+  });
+})();
 // =============================================================================
 
 function sw(id,el){

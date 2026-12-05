@@ -936,6 +936,8 @@ def init_db():
     ])
     _ensure_columns('portfolio_items', [('occupancy', 'TEXT'), ('status', "TEXT DEFAULT 'target'"), ('actuals', 'TEXT'), ('itemised', 'TEXT'), ('margin', 'REAL')])
     _ensure_columns('portfolios', [('equity_type', 'TEXT'), ('equity_value', 'REAL'), ('funding', 'TEXT'), ('fund_rate', 'REAL')])
+    # Per-portfolio fee and cap rate settings (admins only). NULL = use the screener setting.
+    _ensure_columns('portfolios', [('mgr_fee', 'REAL'), ('ba_fee', 'REAL'), ('pm_fee', 'REAL'), ('cap_rate', 'REAL')])
     _ensure_columns('partner_doc_snapshots', [
         ('onedrive_status', 'TEXT'),
         ('onedrive_url', 'TEXT'),
@@ -4232,6 +4234,11 @@ def _portfolio_summary(r, u, item_count=0):
         # construction loan + CBA hold) or 'fund' (investors fund 100%)
         'funding': (r['funding'] if 'funding' in r.keys() else None) or 'debt',
         'fund_rate': r['fund_rate'] if 'fund_rate' in r.keys() else None,
+        # Admin-set overrides of the screener settings (fractions); None = screener setting.
+        'mgr_fee': r['mgr_fee'] if 'mgr_fee' in r.keys() else None,
+        'ba_fee': r['ba_fee'] if 'ba_fee' in r.keys() else None,
+        'pm_fee': r['pm_fee'] if 'pm_fee' in r.keys() else None,
+        'cap_rate': r['cap_rate'] if 'cap_rate' in r.keys() else None,
     }
 
 
@@ -4496,7 +4503,9 @@ def api_update_portfolio(pid):
     equity: {"type": "amount"|"pct", "value": n} or null (= use the screener LVR).
     Equity is the total cash going into the portfolio; debt funds the rest."""
     data = request.get_json(silent=True) or {}
-    if not any(k in data for k in ('name', 'equity', 'funding', 'fund_rate')):
+    _PF_SETTINGS = {'mgr_fee': ('SDA manager fee', 0, 0.5), 'ba_fee': ('Radius BA fee', 0, 0.2),
+                    'pm_fee': ('Radius PM fee', 0, 0.3), 'cap_rate': ('Cap rate', 0.01, 0.2)}
+    if not any(k in data for k in ('name', 'equity', 'funding', 'fund_rate') + tuple(_PF_SETTINGS)):
         return jsonify({'error': 'Nothing to change'}), 400
     sets, vals = [], []
     if 'name' in data:
@@ -4538,6 +4547,24 @@ def api_update_portfolio(pid):
             if not math.isfinite(fr) or fr < 0 or fr > 0.5:
                 return jsonify({'error': 'Fixed return must be between 0% and 50%'}), 400
             sets.append('fund_rate=?'); vals.append(fr)
+    if any(k in data for k in _PF_SETTINGS):
+        # These change Radius' fee income and the valuation, so admins only.
+        if not _is_admin_user(request.current_user):
+            return jsonify({'error': 'Only an admin can change the fees and cap rate on a portfolio'}), 403
+        for k, (label, lo, hi) in _PF_SETTINGS.items():
+            if k not in data:
+                continue
+            v = data.get(k)
+            if v is None or v == '':
+                sets.append(k + '=?'); vals.append(None)
+                continue
+            try:
+                v = float(v)
+            except (TypeError, ValueError):
+                return jsonify({'error': label + ' must be a number'}), 400
+            if not math.isfinite(v) or v < lo or v > hi:
+                return jsonify({'error': '%s must be between %g%% and %g%%' % (label, lo * 100, hi * 100)}), 400
+            sets.append(k + '=?'); vals.append(v)
     db = get_db()
     row, bad = _load_portfolio_for_edit(db, pid)
     if bad:
@@ -4546,7 +4573,7 @@ def api_update_portfolio(pid):
     db.execute("UPDATE portfolios SET " + ', '.join(sets) + ", updated_at=datetime('now') WHERE id=?", vals + [pid])
     db.commit()
     db.close()
-    log_event('portfolio_updated', {'id': pid, 'fields': [k for k in ('name', 'equity', 'funding', 'fund_rate') if k in data]})
+    log_event('portfolio_updated', {'id': pid, 'fields': [k for k in ('name', 'equity', 'funding', 'fund_rate') + tuple(_PF_SETTINGS) if k in data]})
     return jsonify({'ok': True})
 
 
